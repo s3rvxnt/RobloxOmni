@@ -12,11 +12,14 @@ Standard autoexec configurations inject all discovered scripts simultaneously du
 
 Omni replaces uncoordinated execution with an isolated multi-stage bootloader and runtime micro-kernel:
 
-* **Staged Frame Budgeting**: Meters script execution under an adaptive 6.0ms per-frame budget across 5 distinct lifecycle rings, isolating errors per script via coroutine wrappers.
+* **Staged Frame Budgeting**: Meters script execution under an adaptive 6.0ms per-frame budget across 6 distinct lifecycle rings (`Ring -1` through `Ring 4`), isolating errors per script via coroutine wrappers.
+* **OmniTrace Behavioral Tracer (`Shift + F6`)**: Executes in `Ring -1: PreKernel` before any environment mutation to capture runtime telemetry, remote traffic, and capability-membrane traces.
 * **Kernel Task Manager HUD (`Shift + F8`)**: Provides a 100% offline, zero-network diagnostic interface with real-time microsecond CPU profiling, RunService task prioritization, and an automated loop governor ("Memory Foam Rebound") that clamps runaway loops to 15Hz before smoothly recovering them.
-* **Security & Update Gate (`Shift + F7`)**: Features an in-game 40-line lookahead Git diff viewer, an Anti-Trojan Source sanitizer (CVE-2021-42574), and a static AST security scanner that audits obfuscated code, Discord webhooks, and filesystem operations before applying remote updates.
-* **Cryptographic Loadstring Manager (`Shift + F6` / `F6`)**: Stores authorized remote script URLs in an offline ledger (`Omni_TrustedUrls.json`), caches verified payloads locally (`omni_trusted_scripts/`), validates SHA-256 return hashes, and enables per-script auto-update policies.
-* **Monitor-Only Engine Isolation**: Intercepts `task.wait` and `wait` through pristine Frame 0 C-closure trampolines for CPU accounting, while guaranteeing that native Roblox game scripts are never clamped, never paused, and never suspended.
+* **Kernel Packet Logger (`Shift + F7`)**: Real-time `0x83` replication packet dissector and network QoS profiler.
+* **RemoteExecute IPC Bridge & Agent CLI (`preinit/RemoteExecute.lua` + `scripts/roblox_client.py`)**: File-backed bidirectional execution, live Luau expression evaluation (`--eval` / `-q`), `1Hz` world-state snapshots (`--context`), `2Hz` event black-box streaming (`--events`), and log tailing (`--follow`) so external tools and AI agents can interact directly with live clients.
+* **Security & Update Gate (`F6`)**: Features an in-game 40-line lookahead Git diff viewer, an Anti-Trojan Source sanitizer (CVE-2021-42574), and a fast 64 KB head+tail static security scanner that audits obfuscated code, Discord webhooks, and filesystem operations before applying remote updates.
+* **Cryptographic Loadstring Manager (`F7`)**: Stores authorized remote script URLs in an offline ledger (`Omni_TrustedUrls.json`), caches verified payloads locally (`omni_trusted_scripts/`), validates SHA-256 return hashes, and enables per-script auto-update policies.
+* **Monitor-Only Engine Isolation**: Intercepts `task.wait` and `wait` through pristine Frame 0 `getrenv().task` C-closure trampolines for CPU accounting, while guaranteeing that native Roblox game scripts are never clamped, never paused, and never suspended.
 
 ---
 
@@ -30,12 +33,15 @@ Omni structures script execution across 5 deterministic rings, ensuring game sta
 [Injection / Frame 0]
         │
         ▼
+├── Ring -1: PreKernel (autoexec/prekernel/)
+│   └── Synchronous, Frame 0, virgin getgenv(). Capability-membrane & OmniTrace.
+│
 ├── Ring 0: Kernel (autoexec/kernel/)
 │   └── Synchronous, 0ms delay, unyielding. Core schedulers, trampolines, micro-kernel.
 │
 ├── Ring 1: PreInit (autoexec/preinit/)
 │   └── Concurrent via task.spawn once DataModel is ready (game ~= nil).
-│   └── Disarms crash sentinel lockfile (Bootloader_Running.lock).
+│   └── Launches RemoteExecute IPC bridge & disarms crash sentinel lockfile.
 │
 ├── Ring 2: GameLoaded (autoexec/gameloaded/)
 │   └── Triggered when game:IsLoaded() passes (8.0s timeout) + 1 render step settle.
@@ -52,11 +58,12 @@ Omni structures script execution across 5 deterministic rings, ensuring game sta
 
 | Ring | Stage Name | Target Directory | Trigger / Dependency | Scheduling Strategy | Intended Workload |
 | :---: | :--- | :--- | :--- | :--- | :--- |
-| **0** | **Kernel** | `autoexec/kernel/` | Injection Frame 0; initial DataModel access | Synchronous, strictly unyielding | Core schedulers, primitive hooks, Task Manager micro-kernel |
-| **1** | **PreInit** | `autoexec/preinit/` | DataModel available (`game ~= nil`) | Concurrent via `task.spawn` | Anticheat bypasses, remote spies, environment configuration |
-| **2** | **GameLoaded** | `autoexec/gameloaded/` | `game:IsLoaded()` passes (8.0s timeout) | Metered under 6.0ms budget (`runStageWithBudget`) | UI hubs, visual ESP, game-specific enhancement suites |
+| **-1** | **PreKernel** | `autoexec/prekernel/` | Injection Frame 0; virgin `getgenv()` | Synchronous, strictly unyielding | `OmniTrace.lua` capability membrane & early telemetry |
+| **0** | **Kernel** | `autoexec/kernel/` | Injection Frame 0; initial DataModel access | Synchronous, strictly unyielding | Core schedulers, primitive hooks, Task Manager & Packet Logger |
+| **1** | **PreInit** | `autoexec/preinit/` | DataModel available (`game ~= nil`) | Concurrent via `task.spawn` | `RemoteExecute.lua` IPC bridge, environment configuration |
+| **2** | **GameLoaded** | `autoexec/gameloaded/` | `game:IsLoaded()` passes (8.0s timeout) | Metered under 6.0ms budget (`runStageWithBudget`) | UI hubs, visual ESP, Loadstring Manager, enhancement suites |
 | **3** | **CharacterReady** | `autoexec/characterloaded/` | `LocalPlayer` (10s) & `Character` (12s) ready | Metered under 6.0ms budget (`runStageWithBudget`) | Character controllers, tool equippers, movement modifications |
-| **4** | **Deferred** | `autoexec/deferred/` | Post-startup idle (0.5s settling buffer) | Sequential: 1 script per frame (`Heartbeat:Wait()`) | Webhook loggers, memory cleanup routines, anti-idle bots |
+| **4** | **Deferred** | `autoexec/deferred/` | Post-startup idle (0.5s settling buffer) | Sequential: 1 script per frame (`Heartbeat:Wait()`) | Background diagnostics, memory cleanup routines, anti-idle |
 
 ### Frame Budget Mechanics
 
@@ -460,15 +467,19 @@ If configuring manually, place `Bootloader.lua` into your executor's `autoexec/`
 ```text
 YourExecutor/
 ├── autoexec/
-│   └── Bootloader.lua                  # Primary entry point (Frame 0 bootloader)
+│   └── Bootloader.lua                  # Primary entry point (Frame 0 5-Ring bootloader)
 └── workspace/
     ├── Omni_Settings.json              # Optional configuration overrides
     ├── Omni_Ledger.json                # Installed component version ledger
     ├── manifest.json                   # Component checksums and metadata
     └── autoexec/
-        ├── kernel/                     # Ring 0: Micro-kernel & scheduler
-        │   └── KernelTaskManager.lua
-        ├── preinit/                    # Ring 1: Concurrent Frame 0 scripts
+        ├── prekernel/                  # Ring -1: Virgin-environment Frame 0 tracer
+        │   └── OmniTrace.lua
+        ├── kernel/                     # Ring 0: Micro-kernel, scheduler & packet dissector
+        │   ├── KernelTaskManager.lua
+        │   └── KernelPacketLogger.lua
+        ├── preinit/                    # Ring 1: Concurrent Frame 0 IPC & utilities
+        │   └── RemoteExecute.lua
         ├── gameloaded/                 # Ring 2: Executes after game:IsLoaded() (6.0ms budget)
         │   ├── OmniEnhancementSuite.lua
         │   └── OmniLoadstringManager.lua
@@ -487,6 +498,34 @@ Settings are configured via `workspace/Omni_Settings.json`:
 ```
 
 * `disable_wait_hooks` (`boolean`): When set to `true`, completely disables kernel `task.wait` and `wait` trampolines at boot.
+
+---
+
+## RemoteExecute IPC Bridge & Python CLI
+
+`preinit/RemoteExecute.lua` exposes a local file-backed IPC bridge inside `<YourExecutor>/workspace/`, paired with the zero-dependency Python 3 CLI at `scripts/roblox_client.py` (which auto-discovers your executor's `workspace/` directory or reads `OMNI_WORKSPACE`):
+
+```powershell
+# Check active Roblox clients, FPS, Ping, PlaceId, HP, Tool & Position
+python scripts/roblox_client.py --status
+
+# Full 1Hz live in-game world snapshot (camera raycast, nearby players/NPCs/prompts, GUI)
+python scripts/roblox_client.py --context
+
+# Stream or inspect the 2Hz in-game event black-box (errors, chat, prompts, damage, attributes)
+python scripts/roblox_client.py --events
+
+# Evaluate any live Luau expression and print structured JSON output
+python scripts/roblox_client.py -q "{place = game.PlaceId, pos = game.Players.LocalPlayer.Character.PrimaryPart.Position}" --json
+
+# Execute a Luau snippet or .lua file directly on the active client without touching executor UI
+python scripts/roblox_client.py -e "print('Connected from CLI!')"
+python scripts/roblox_client.py -f path/to/script.lua
+
+# Stream live print/warn/error output or inspect Kernel Task Manager CPU timings
+python scripts/roblox_client.py --follow
+python scripts/roblox_client.py --scheduler-profile
+```
 
 ---
 

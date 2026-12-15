@@ -1,5 +1,5 @@
 --!stage Kernel
---!priority 970
+--!priority 960
 --!name: OmniLoadstringManager
 -- ==============================================================================
 -- OMNI LOADSTRING & TRUST MANAGER (F7)

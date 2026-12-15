@@ -219,6 +219,16 @@ local function isObfuscatedCode(src, chunkname)
 
     if type(src) ~= "string" or #src < 10 then return false end
     if src:sub(1, 4) == "\27Lua" then return true end
+    if #src > 500000 then return true end
+
+    local _, commentEnd = src:find("^%s*%-%-%[(=*)%[.-%]%1%]")
+    local codeStart = (commentEnd or 0) + 1
+    local codeSample = src:sub(codeStart, codeStart + 15000)
+    for line in codeSample:gmatch("[^\r\n]+") do
+        if #line > 2500 and not line:match("^%s*%-%-") then
+            return true
+        end
+    end
 
     -- Structured source code inspection (30+ lines, reasonable avg line length, 5+ functions)
     local lineCount = 0
@@ -235,20 +245,20 @@ local function isObfuscatedCode(src, chunkname)
     if lineCount >= 30 and avgLen <= 250 and funcCount >= 5 then
         for line in src:gmatch("[^\r\n]+") do
             if #line > 2500 and not line:match("^%s*%-%-") then
-                if line:find("string%.char") or line:find("bit32") or line:find("getfenv") or line:find("unpack") or line:find("table%.concat") then
-                    return true
-                end
+                return true
             end
         end
         return false
     end
 
-    local head = src:sub(1, 4000):lower()
+    local head = codeSample:sub(1, 4000):lower()
     return head:find("luraph", 1, true) ~= nil
         or head:find("lph_", 1, true) ~= nil
         or head:find("lh={", 1, true) ~= nil
         or head:find("lh = {", 1, true) ~= nil
         or head:find(",lh={},", 1, true) ~= nil
+        or head:find("decompressbuffer", 1, true) ~= nil
+        or head:find("compressionalgorithm.zstd", 1, true) ~= nil
         or head:find("luaauth", 1, true) ~= nil
         or head:find("luarmor", 1, true) ~= nil
         or head:find("luaarmor", 1, true) ~= nil
@@ -311,12 +321,12 @@ end
 
 do
     local _cachedFallbackLoaderScript = nil
-    local _lastFallbackScanClock = 0
+    local _lastFallbackScanClock = -100
 
     local function getFallbackLoaderScriptName()
         local now = os.clock()
-        if _cachedFallbackLoaderScript and (now - _lastFallbackScanClock) < 10.0 then
-            return _cachedFallbackLoaderScript
+        if (now - _lastFallbackScanClock) < 10.0 then
+            return _cachedFallbackLoaderScript or "ExecutorScript"
         end
         _lastFallbackScanClock = now
         pcall(function()
@@ -737,10 +747,12 @@ local SchedulerPersistence = {
 SchedulerPersistence.load = function()
     if not (isfile and readfile and HttpService and HttpService.JSONDecode) then return end
     local filePath = SchedulerPersistence.file
-    if not isfile(filePath) and isfile("workspace/" .. filePath) then
+    local exists = isfile(filePath)
+    if not exists and isfile("workspace/" .. filePath) then
         filePath = "workspace/" .. filePath
+        exists = true
     end
-    if not isfile(filePath) then return end
+    if not exists then return end
 
     local ok, raw = pcall(readfile, filePath)
     if not ok or not raw or raw == "" then return end
@@ -3955,25 +3967,35 @@ getgenv()._KernelOrigTaskWait = origTaskWait
 getgenv()._KernelOrigWait = origWait
 
 if getgenv()._OmniEnableWaitHooks ~= false then
-    local rawTaskTable = task
+    local renvTask = (type(getrenv) == "function" and type(getrenv()) == "table" and rawget(getrenv(), "task")) or nil
+    local rawTaskTable = (type(renvTask) == "table" and renvTask) or task
+    local wrapCC = (type(newcclosure) == "function" and newcclosure) or function(fn) return fn end
     if type(rawTaskTable) == "table" then
-        getgenv().task = setmetatable({
-            wait = function(...)
-                local activeHook = getgenv()._OmniActiveHookedTaskWait
-                if activeHook then
-                    return activeHook(...)
-                end
-                return origTaskWait(...)
+        local clonedTask = (table.clone and table.clone(rawTaskTable)) or {}
+        if next(clonedTask) == nil then
+            for tk, tv in pairs(rawTaskTable) do
+                clonedTask[tk] = tv
             end
-        }, { __index = rawTaskTable })
+        end
+        clonedTask.wait = wrapCC(function(...)
+            local activeHook = getgenv()._OmniActiveHookedTaskWait
+            if activeHook then
+                return activeHook(...)
+            end
+            return origTaskWait(...)
+        end)
+        if table.freeze then
+            pcall(table.freeze, clonedTask)
+        end
+        getgenv().task = clonedTask
     end
-    getgenv().wait = function(...)
+    getgenv().wait = wrapCC(function(...)
         local activeHook = getgenv()._OmniActiveHookedWait
         if activeHook then
             return activeHook(...)
         end
         return origWait(...)
-    end
+    end)
     getgenv()._OmniWaitTrampolineInstalled = true
 end
 

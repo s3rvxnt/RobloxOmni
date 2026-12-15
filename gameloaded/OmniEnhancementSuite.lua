@@ -1,6 +1,6 @@
 --!stage PreInit
 --!name OmniEnhancementSuite
---!priority 230
+--!priority 210
 -- ============================================================================
 -- OmniEnhancementSuite.lua
 -- Comprehensive In-Game Enhancement Suite for Roblox (Omni Ecosystem)

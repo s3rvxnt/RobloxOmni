@@ -1089,33 +1089,35 @@ local hudScreenGui = nil
 
 local cachedMouseLockController = nil
 local function disableShiftLockIfActive()
-    if type(genv.DisableOmniShiftLock) == "function" then
-        pcall(genv.DisableOmniShiftLock)
-        return
-    end
-    pcall(function()
-        if not cachedMouseLockController or type(cachedMouseLockController) ~= "table" or rawget(cachedMouseLockController, "isMouseLocked") == nil then
-            cachedMouseLockController = nil
-            if type(getgc) == "function" then
-                for _, v in ipairs(getgc(true)) do
-                    if type(v) == "table" and rawget(v, "isMouseLocked") ~= nil and rawget(v, "mouseLockToggledEvent") ~= nil then
-                        cachedMouseLockController = v
-                        break
+    task.spawn(function()
+        if type(genv.DisableOmniShiftLock) == "function" then
+            pcall(genv.DisableOmniShiftLock)
+            return
+        end
+        pcall(function()
+            if not cachedMouseLockController or type(cachedMouseLockController) ~= "table" or rawget(cachedMouseLockController, "isMouseLocked") == nil then
+                cachedMouseLockController = nil
+                if type(getgc) == "function" then
+                    for _, v in ipairs(getgc(true)) do
+                        if type(v) == "table" and rawget(v, "isMouseLocked") ~= nil and rawget(v, "mouseLockToggledEvent") ~= nil then
+                            cachedMouseLockController = v
+                            break
+                        end
                     end
                 end
             end
-        end
-        if cachedMouseLockController and (cachedMouseLockController.isMouseLocked == true or (type(cachedMouseLockController.GetIsMouseLocked) == "function" and cachedMouseLockController:GetIsMouseLocked() == true)) then
-            if type(cachedMouseLockController.OnMouseLockToggled) == "function" then
-                cachedMouseLockController:OnMouseLockToggled()
+            if cachedMouseLockController and (cachedMouseLockController.isMouseLocked == true or (type(cachedMouseLockController.GetIsMouseLocked) == "function" and cachedMouseLockController:GetIsMouseLocked() == true)) then
+                if type(cachedMouseLockController.OnMouseLockToggled) == "function" then
+                    cachedMouseLockController:OnMouseLockToggled()
+                end
             end
-        end
-    end)
-    pcall(function()
-        local ugs = UserSettings():GetService("UserGameSettings")
-        if ugs and ugs.RotationType == Enum.RotationType.CameraRelative then
-            ugs.RotationType = Enum.RotationType.MovementRelative
-        end
+        end)
+        pcall(function()
+            local ugs = UserSettings():GetService("UserGameSettings")
+            if ugs and ugs.RotationType == Enum.RotationType.CameraRelative then
+                ugs.RotationType = Enum.RotationType.MovementRelative
+            end
+        end)
     end)
 end
 

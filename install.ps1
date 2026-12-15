@@ -6,17 +6,15 @@ param([string]$Path)
 $ErrorActionPreference = 'Stop'
 
 Write-Host ""
-Write-Host "  Omni" -ForegroundColor Cyan
-Write-Host "  Zero lag. Adaptive budgeting. Zero-trust security gate." -ForegroundColor DarkGray
+Write-Host "  Omni v1.1" -ForegroundColor Cyan
+Write-Host "  5-Ring Micro-Kernel. OmniTrace. RemoteExecute IPC. Zero-trust security gate." -ForegroundColor DarkGray
 Write-Host ""
 
 $detectedRoots = [System.Collections.Generic.List[string]]::new()
 
-# If user provided an explicit path
 if ($Path -and (Test-Path $Path)) {
     $detectedRoots.Add((Get-Item $Path).FullName)
 } else {
-    # Scan standard executor locations across the system
     # Universal Invariant: Every Roblox executor places 'autoexec' and 'workspace' as sibling folders in its root.
     $searchRoots = @(
         (Get-Location).Path,
@@ -30,7 +28,6 @@ if ($Path -and (Test-Path $Path)) {
     foreach ($searchRoot in $searchRoots) {
         if (-not (Test-Path $searchRoot)) { continue }
 
-        # Check the search root itself
         $hasWs = Test-Path (Join-Path $searchRoot 'workspace')
         $hasAe = (Test-Path (Join-Path $searchRoot 'autoexec')) -or (Test-Path (Join-Path $searchRoot 'autoexe'))
         if ($hasWs -and $hasAe) {
@@ -38,7 +35,6 @@ if ($Path -and (Test-Path $Path)) {
             if (-not $detectedRoots.Contains($full)) { $detectedRoots.Add($full) }
         }
 
-        # Check 1-level deep subdirectories
         Get-ChildItem -Path $searchRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
             $subWs = Test-Path (Join-Path $_.FullName 'workspace')
             $subAe = (Test-Path (Join-Path $_.FullName 'autoexec')) -or (Test-Path (Join-Path $_.FullName 'autoexe'))
@@ -51,10 +47,9 @@ if ($Path -and (Test-Path $Path)) {
     }
 }
 
-# If still not found, prompt interactively
 if ($detectedRoots.Count -eq 0) {
     Write-Host "[?] No executor directory automatically detected." -ForegroundColor Yellow
-    $userPath = Read-Host "    Enter your executor folder path (e.g. C:\Executors\Solara)"
+    $userPath = Read-Host "    Enter your executor folder path (e.g. C:\Executors\Potassium)"
     if ($userPath -and (Test-Path $userPath)) {
         $detectedRoots.Add((Get-Item $userPath).FullName)
     } else {
@@ -70,15 +65,26 @@ foreach ($root in $detectedRoots) {
 }
 Write-Host ""
 
-# Fetch or load components once into memory
 $components = [ordered]@{
     "Bootloader" = @{
         LocalPath = "Bootloader.lua"
         RemoteUrl = "https://raw.githubusercontent.com/s3rvxnt/RobloxOmni/main/Bootloader.lua"
     }
+    "OmniTrace" = @{
+        LocalPath = "prekernel\OmniTrace.lua"
+        RemoteUrl = "https://raw.githubusercontent.com/s3rvxnt/RobloxOmni/main/prekernel/OmniTrace.lua"
+    }
     "KernelTaskManager" = @{
         LocalPath = "kernel\KernelTaskManager.lua"
         RemoteUrl = "https://raw.githubusercontent.com/s3rvxnt/RobloxOmni/main/kernel/KernelTaskManager.lua"
+    }
+    "KernelPacketLogger" = @{
+        LocalPath = "kernel\KernelPacketLogger.lua"
+        RemoteUrl = "https://raw.githubusercontent.com/s3rvxnt/RobloxOmni/main/kernel/KernelPacketLogger.lua"
+    }
+    "RemoteExecute" = @{
+        LocalPath = "preinit\RemoteExecute.lua"
+        RemoteUrl = "https://raw.githubusercontent.com/s3rvxnt/RobloxOmni/main/preinit/RemoteExecute.lua"
     }
     "OmniEnhancementSuite" = @{
         LocalPath = "gameloaded\OmniEnhancementSuite.lua"
@@ -111,33 +117,21 @@ foreach ($comp in $components.Keys) {
 
 $excludeList = @("Bootloader.lua", "CustomAutoExec.lua", "OmniBootloader.lua", "que_on_teleport.lua")
 
-# Deploy to each detected executor
 foreach ($root in $detectedRoots) {
     $execName = Split-Path $root -Leaf
     $autoexecDir = if (Test-Path (Join-Path $root "autoexe")) { Join-Path $root "autoexe" } else { Join-Path $root "autoexec" }
     $workspaceDir = Join-Path $root "workspace"
-    $targetPreinit = Join-Path $workspaceDir "autoexec\preinit"
+    $targetPrekernel = Join-Path $workspaceDir "autoexec\prekernel"
     $targetKernel = Join-Path $workspaceDir "autoexec\kernel"
+    $targetPreinit = Join-Path $workspaceDir "autoexec\preinit"
     $targetGameloaded = Join-Path $workspaceDir "autoexec\gameloaded"
 
-    if (-not (Test-Path $autoexecDir)) {
-        New-Item -ItemType Directory -Path $autoexecDir -Force | Out-Null
-    }
-    if (-not (Test-Path $workspaceDir)) {
-        New-Item -ItemType Directory -Path $workspaceDir -Force | Out-Null
-    }
-    if (-not (Test-Path $targetPreinit)) {
-        New-Item -ItemType Directory -Path $targetPreinit -Force | Out-Null
-    }
-    if (-not (Test-Path $targetKernel)) {
-        New-Item -ItemType Directory -Path $targetKernel -Force | Out-Null
-    }
-    if (-not (Test-Path $targetGameloaded)) {
-        New-Item -ItemType Directory -Path $targetGameloaded -Force | Out-Null
+    foreach ($dir in @($autoexecDir, $workspaceDir, $targetPrekernel, $targetKernel, $targetPreinit, $targetGameloaded)) {
+        if (-not (Test-Path $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
     }
 
-    # Safe migration: backup and move loose third-party scripts from autoexec into workspace/autoexec/preinit/
-    # PreInit ensures they execute immediately at Frame 0 just like native autoexec
     $legacyFiles = Get-ChildItem -Path $autoexecDir -File -ErrorAction SilentlyContinue | Where-Object {
         $excludeList -notcontains $_.Name -and ($_.Extension -in @(".lua", ".luau", ".txt"))
     }
@@ -164,43 +158,35 @@ foreach ($root in $detectedRoots) {
         }
     }
 
-    # Deploy Bootloader.lua (strictly UTF-8 WITHOUT BOM)
-    $bootloaderDest = Join-Path $autoexecDir "Bootloader.lua"
-    [IO.File]::WriteAllText($bootloaderDest, $contents["Bootloader"], [Text.UTF8Encoding]::new($false))
+    $utf8NoBom = [Text.UTF8Encoding]::new($false)
 
-    # Deploy KernelTaskManager.lua
-    $ktmDest = Join-Path $targetKernel "KernelTaskManager.lua"
-    [IO.File]::WriteAllText($ktmDest, $contents["KernelTaskManager"], [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $autoexecDir "Bootloader.lua"), $contents["Bootloader"], $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $targetPrekernel "OmniTrace.lua"), $contents["OmniTrace"], $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $targetKernel "KernelTaskManager.lua"), $contents["KernelTaskManager"], $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $targetKernel "KernelPacketLogger.lua"), $contents["KernelPacketLogger"], $utf8NoBom)
 
-    # Deploy OmniEnhancementSuite.lua
-    $oesDest = Join-Path $targetGameloaded "OmniEnhancementSuite.lua"
-    [IO.File]::WriteAllText($oesDest, $contents["OmniEnhancementSuite"], [Text.UTF8Encoding]::new($false))
-
-    # Deploy OmniLoadstringManager.lua
-    $olmDest = Join-Path $targetGameloaded "OmniLoadstringManager.lua"
-    [IO.File]::WriteAllText($olmDest, $contents["OmniLoadstringManager"], [Text.UTF8Encoding]::new($false))
-
-    # Deploy manifest.json (both root workspace and autoexec folder for zero-drift)
-    if ($contents["manifest"]) {
-        $manifestWsDest = Join-Path $workspaceDir "manifest.json"
-        [IO.File]::WriteAllText($manifestWsDest, $contents["manifest"], [Text.UTF8Encoding]::new($false))
-        $manifestAeDest = Join-Path (Join-Path $workspaceDir "autoexec") "manifest.json"
-        [IO.File]::WriteAllText($manifestAeDest, $contents["manifest"], [Text.UTF8Encoding]::new($false))
+    # Deploy RemoteExecute (update existing .txt if user had legacy .txt, otherwise write .lua so no duplicate runs)
+    $existingRemTxt = Join-Path $targetPreinit "RemoteExecute.txt"
+    if (Test-Path $existingRemTxt) {
+        [IO.File]::WriteAllText($existingRemTxt, $contents["RemoteExecute"], $utf8NoBom)
+        $remRelPath = "autoexec/preinit/RemoteExecute.txt"
+    } else {
+        [IO.File]::WriteAllText((Join-Path $targetPreinit "RemoteExecute.lua"), $contents["RemoteExecute"], $utf8NoBom)
+        $remRelPath = "autoexec/preinit/RemoteExecute.lua"
     }
 
-    # Write Omni_Autoexec.marker into workspace for zero-race teleport persistence
-    $autoexecMarkerDest = Join-Path $workspaceDir "Omni_Autoexec.marker"
-    [IO.File]::WriteAllText($autoexecMarkerDest, [string]$timestamp, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $targetGameloaded "OmniEnhancementSuite.lua"), $contents["OmniEnhancementSuite"], $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $targetGameloaded "OmniLoadstringManager.lua"), $contents["OmniLoadstringManager"], $utf8NoBom)
 
-    # Write Omni_Installed.marker into workspace for zero-race teleport persistence
-    $markerDest = Join-Path $workspaceDir "Omni_Installed.marker"
-    [IO.File]::WriteAllText($markerDest, [string]$timestamp, [Text.UTF8Encoding]::new($false))
+    if ($contents["manifest"]) {
+        [IO.File]::WriteAllText((Join-Path $workspaceDir "manifest.json"), $contents["manifest"], $utf8NoBom)
+        [IO.File]::WriteAllText((Join-Path (Join-Path $workspaceDir "autoexec") "manifest.json"), $contents["manifest"], $utf8NoBom)
+    }
 
-    # Write Omni_KernelInitialized.marker into workspace
-    $kernelMarkerDest = Join-Path $workspaceDir "Omni_KernelInitialized.marker"
-    [IO.File]::WriteAllText($kernelMarkerDest, [string]$timestamp, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $workspaceDir "Omni_Autoexec.marker"), [string]$timestamp, $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $workspaceDir "Omni_Installed.marker"), [string]$timestamp, $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $workspaceDir "Omni_KernelInitialized.marker"), [string]$timestamp, $utf8NoBom)
 
-    # Initialize Omni_Ledger.json with pre-installed components (preserving existing auto_update preference)
     $ledgerDest = Join-Path $workspaceDir "Omni_Ledger.json"
     $autoUpdatePref = $false
     if (Test-Path $ledgerDest) {
@@ -227,26 +213,47 @@ foreach ($root in $detectedRoots) {
     }
 
     $ledgerObj = [PSCustomObject]@{
-        version = "1.0.0"
+        version = "1.1.0"
         auto_update = $autoUpdatePref
         components = [PSCustomObject]@{
+            OmniTrace = [PSCustomObject]@{
+                installed = $true
+                lastSeenVersion = "1.1.0"
+                path = "autoexec/prekernel/OmniTrace.lua"
+                sha256 = $(if ($manifestHashes["OmniTrace"]) { $manifestHashes["OmniTrace"] } else { "" })
+                updatedAt = [int]$timestamp
+            }
             KernelTaskManager = [PSCustomObject]@{
                 installed = $true
-                lastSeenVersion = "1.0.0"
+                lastSeenVersion = "1.1.0"
                 path = "autoexec/kernel/KernelTaskManager.lua"
                 sha256 = $(if ($manifestHashes["KernelTaskManager"]) { $manifestHashes["KernelTaskManager"] } else { "" })
                 updatedAt = [int]$timestamp
             }
+            KernelPacketLogger = [PSCustomObject]@{
+                installed = $true
+                lastSeenVersion = "1.1.0"
+                path = "autoexec/kernel/KernelPacketLogger.lua"
+                sha256 = $(if ($manifestHashes["KernelPacketLogger"]) { $manifestHashes["KernelPacketLogger"] } else { "" })
+                updatedAt = [int]$timestamp
+            }
+            RemoteExecute = [PSCustomObject]@{
+                installed = $true
+                lastSeenVersion = "1.1.0"
+                path = $remRelPath
+                sha256 = $(if ($manifestHashes["RemoteExecute"]) { $manifestHashes["RemoteExecute"] } else { "" })
+                updatedAt = [int]$timestamp
+            }
             OmniEnhancementSuite = [PSCustomObject]@{
                 installed = $true
-                lastSeenVersion = "1.0.0"
+                lastSeenVersion = "1.1.0"
                 path = "autoexec/gameloaded/OmniEnhancementSuite.lua"
                 sha256 = $(if ($manifestHashes["OmniEnhancementSuite"]) { $manifestHashes["OmniEnhancementSuite"] } else { "" })
                 updatedAt = [int]$timestamp
             }
             OmniLoadstringManager = [PSCustomObject]@{
                 installed = $true
-                lastSeenVersion = "1.0.0"
+                lastSeenVersion = "1.1.0"
                 path = "autoexec/gameloaded/OmniLoadstringManager.lua"
                 sha256 = $(if ($manifestHashes["OmniLoadstringManager"]) { $manifestHashes["OmniLoadstringManager"] } else { "" })
                 updatedAt = [int]$timestamp
@@ -254,7 +261,7 @@ foreach ($root in $detectedRoots) {
         }
     }
     $ledgerJson = $ledgerObj | ConvertTo-Json -Depth 4
-    [IO.File]::WriteAllText($ledgerDest, $ledgerJson, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($ledgerDest, $ledgerJson, $utf8NoBom)
 
     Write-Host "[OK] $execName" -ForegroundColor Green
     if ($migratedCount -gt 0) {
@@ -263,14 +270,10 @@ foreach ($root in $detectedRoots) {
     if ($skippedCount -gt 0) {
         Write-Host "     -> Skipped $skippedCount colliding file(s) to prevent overwriting" -ForegroundColor DarkYellow
     }
-    Write-Host "     -> Deployed Bootloader.lua to autoexec/ (UTF-8 without BOM)" -ForegroundColor Gray
-    Write-Host "     -> Deployed KernelTaskManager.lua to workspace/autoexec/kernel/" -ForegroundColor Gray
-    Write-Host "     -> Deployed OmniEnhancementSuite.lua to workspace/autoexec/gameloaded/" -ForegroundColor Gray
-    Write-Host "     -> Deployed OmniLoadstringManager.lua to workspace/autoexec/gameloaded/" -ForegroundColor Gray
-    Write-Host "     -> Deployed manifest.json to workspace/ and workspace/autoexec/" -ForegroundColor Gray
-    Write-Host "     -> Created markers and initialized Omni_Ledger.json (v1.0.0)" -ForegroundColor Gray
+    Write-Host "     -> Deployed Bootloader.lua, OmniTrace (PreKernel), KernelTaskManager, KernelPacketLogger, RemoteExecute, OmniEnhancementSuite & OmniLoadstringManager" -ForegroundColor Gray
+    Write-Host "     -> Deployed manifest.json and initialized Omni_Ledger.json (v1.1.0)" -ForegroundColor Gray
 }
 
 Write-Host ""
-Write-Host "All set. Launch Roblox to start." -ForegroundColor Green
+Write-Host "All set. Launch Roblox to start (use scripts/roblox_client.py --status for live CLI/agent IPC)." -ForegroundColor Green
 Write-Host ""

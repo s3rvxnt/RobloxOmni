@@ -1,6 +1,7 @@
 --[[
-    Adaptive Frame-Budgeted Autoexec Bootloader (4-Tier Ring Architecture)
+    Adaptive Frame-Budgeted Autoexec Bootloader (5-Tier Ring Architecture)
     ----------------------------------------------------------------------
+    - Ring -1: Pre-Kernel (autoexec/prekernel/) -> Frame 0, NO yields, earliest instrumentation above Kernel
     - Ring 0: Bootloader & Kernel (autoexec/kernel/) -> Frame 0, NO yields, purely environment & hooks
     - Ring 1: DataModel Level (game ~= nil) -> PreInit / Universal / PlaceId / UniverseId (nodelay)
     - Ring 2: Network Client Level (game.Players ~= nil) -> GameLoaded (IsLoaded, 6ms budget)
@@ -151,8 +152,10 @@ local _rawHttpGet  = (_isGameHttpGet and game.HttpGet) or (type(httpget) == "fun
 local _clonedHttpGet = _capturePrimitive(_rawHttpGet, "HttpGet")
 
 -- Capture pristine task.wait and wait C-closures at Frame 0 before any third-party hooks
-local _rawTaskWait = (task and type(task.wait) == "function" and task.wait) or nil
-local _rawWait = (type(wait) == "function" and wait) or nil
+local _renv = (type(getrenv) == "function" and getrenv()) or nil
+local _renvTask = (type(_renv) == "table" and type(rawget(_renv, "task")) == "table" and rawget(_renv, "task")) or nil
+local _rawTaskWait = (_renvTask and type(_renvTask.wait) == "function" and _renvTask.wait) or (task and type(task.wait) == "function" and task.wait) or nil
+local _rawWait = (type(_renv) == "table" and type(rawget(_renv, "wait")) == "function" and rawget(_renv, "wait")) or (type(wait) == "function" and wait) or nil
 local _clonedTaskWait = _capturePrimitive(_rawTaskWait, "task.wait")
 local _clonedWait = _capturePrimitive(_rawWait, "wait")
 if not getgenv()._KernelOrigTaskWait and _clonedTaskWait then
@@ -414,7 +417,7 @@ local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 
-local CURRENT_OMNI_VERSION = "1.0.0"
+local CURRENT_OMNI_VERSION = "1.1.0"
 local TARGET_BUDGET_MS = 6.0 -- Max Lua ms per frame before yielding to host engine
 
 -- Teleport / Rejoin Boundary Detection:
@@ -422,8 +425,11 @@ local TARGET_BUDGET_MS = 6.0 -- Max Lua ms per frame before yielding to host eng
 -- When entering a new game session, game (DataModel) is a brand new C++ instance.
 -- As per zero-cleanup invariant: we do ZERO cleanup on teleport (Roblox automatically purges the old DataModel).
 -- We simply wipe all stale runtime flags so the new game boots completely fresh.
+local _omniTraceVault = { _fromBootloader = true, _supportsTransformSource = true }
 local currentDM = game
 if getgenv()._OmniCurrentDataModel and getgenv()._OmniCurrentDataModel ~= currentDM then
+    getgenv()._KernelOrigGame = rawGame
+    getgenv()._KernelTaskManagerDataModel = nil
     getgenv()._OmniBootloaderRunning = nil
     getgenv()._OmniBootloaderLoaded = nil
     getgenv()._OmniBootloaderHandoffActive = nil
@@ -437,6 +443,7 @@ if getgenv()._OmniCurrentDataModel and getgenv()._OmniCurrentDataModel ~= curren
     getgenv()._KernelPacketLoggerLoaded = nil
     getgenv()._KernelPacketLoggerRunning = nil
     getgenv()._KernelPacketLoggerGui = nil
+    _omniTraceVault.cleanUp = nil
     getgenv()._OmniTraceCleanUp = nil
     getgenv()._OmniRemoteExecuteCleanUp = nil
     getgenv()._OmniRemoteExecuteRunning = nil
@@ -534,8 +541,17 @@ local function isObfuscatedCode(src, chunkname)
 
     if type(src) ~= "string" or #src < 10 then return false end
     if src:sub(1, 4) == "\27Lua" then return true end
+    if #src > 500000 then return true end
 
-    local sample = #src > 10000 and src:sub(1, 10000) or src
+    local _, commentEnd = src:find("^%s*%-%-%[(=*)%[.-%]%1%]")
+    local codeStart = (commentEnd or 0) + 1
+    local sample = src:sub(codeStart, codeStart + 15000)
+
+    for line in sample:gmatch("[^\r\n]+") do
+        if #line > 2500 and not line:match("^%s*%-%-") then
+            return true
+        end
+    end
 
     -- Structured source code inspection (30+ lines, reasonable avg line length, 5+ functions)
     local lineCount = 0
@@ -550,13 +566,6 @@ local function isObfuscatedCode(src, chunkname)
 
     -- Human-readable structured source code is not obfuscated unless it contains a dense VM line
     if lineCount >= 30 and avgLen <= 250 and funcCount >= 5 then
-        for line in sample:gmatch("[^\r\n]+") do
-            if #line > 2500 and not line:match("^%s*%-%-") then
-                if line:find("string%.char") or line:find("bit32") or line:find("getfenv") or line:find("unpack") or line:find("table%.concat") then
-                    return true
-                end
-            end
-        end
         return false
     end
 
@@ -566,6 +575,8 @@ local function isObfuscatedCode(src, chunkname)
         or head:find("lh={", 1, true) ~= nil
         or head:find("lh = {", 1, true) ~= nil
         or head:find(",lh={},", 1, true) ~= nil
+        or head:find("decompressbuffer", 1, true) ~= nil
+        or head:find("compressionalgorithm.zstd", 1, true) ~= nil
         or head:find("luaauth", 1, true) ~= nil
         or head:find("luarmor", 1, true) ~= nil
         or head:find("luaarmor", 1, true) ~= nil
@@ -686,7 +697,7 @@ local function recordFetch(url, body)
     local h = computeSha256(body)
     if h then
         _fetchedUrlByContentHash[h] = url
-        local normH = computeSha256(body:gsub("\r\n", "\n"))
+        local normH = body:find("\r", 1, true) and computeSha256(body:gsub("\r\n", "\n")) or h
         if normH then
             _fetchedUrlByContentHash[normH] = url
         end
@@ -955,13 +966,17 @@ local function auditScriptContent(code)
         end
     end
 
+    -- Bound full-text regex / lowercasing sweeps to a 64 KB head+tail window so 4.5 MB single-line
+    -- Stage 3 Superflow/Luraph VMs never stall the main thread for seconds on string copies.
+    local scanWindow = #code > 65536 and (code:sub(1, 32768) .. "\n" .. code:sub(-32768)) or code
+
     -- 8. Known Obfuscator Signatures
     if not isObfuscated then
         local head = code:sub(1, 4000):lower()
         if isObfuscatedCode(head, "") then
             isObfuscated = true
         else
-            local lower = code:lower()
+            local lower = scanWindow:lower()
             local obfKeywords = {
                 "luarmor", "luraph", "ironbrew", "moonsec", "prometheus", "psu obfuscator",
                 "aztup", "boron", "wearedevs obfuscator", "synapse xen",
@@ -983,19 +998,19 @@ local function auditScriptContent(code)
     local hasHomoglyphs = false
 
     -- Check Zero-Width / Invisible Space sequences
-    if code:find("\226\128\139") or code:find("\226\128\140") or code:find("\226\128\141")
-        or code:find("\239\187\191") or code:find("\226\128\142") or code:find("\226\128\143")
-        or code:find("\226\128[\128-\138]") or code:find("\226\129\160") or code:find("\194\173") then
+    if scanWindow:find("\226\128\139") or scanWindow:find("\226\128\140") or scanWindow:find("\226\128\141")
+        or scanWindow:find("\239\187\191") or scanWindow:find("\226\128\142") or scanWindow:find("\226\128\143")
+        or scanWindow:find("\226\128[\128-\138]") or scanWindow:find("\226\129\160") or scanWindow:find("\194\173") then
         hasZeroWidth = true
     end
 
     -- Check Trojan Source BiDi Overrides / Isolates (U+202A-U+202E and U+2066-U+2069)
-    if code:find("\226\128[\170-\174]") or code:find("\226\129[\166-\169]") then
+    if scanWindow:find("\226\128[\170-\174]") or scanWindow:find("\226\129[\166-\169]") then
         hasBidiTrojan = true
     end
 
     -- Check Cyrillic/Greek Homoglyphs disguised in identifiers (strip comments & string literals first)
-    for line in code:gmatch("[^\r\n]+") do
+    for line in scanWindow:gmatch("[^\r\n]+") do
         if not line:match("^%s*%-%-") then -- Skip pure comments
             local strippedLine = line:gsub('"[^"]*"', '""'):gsub("'[^']*'", "''")
             if strippedLine:find("[\208-\209][\128-\191]") or strippedLine:find("[\206-\207][\128-\191]") then
@@ -1017,28 +1032,28 @@ local function auditScriptContent(code)
         table.insert(badges, { label = "🛑 Obfuscated", color = Color3.fromRGB(255, 65, 65) })
     end
 
-    if code:find("discord%.com/api/webhooks") or code:find("discordapp%.com/api/webhooks")
-        or code:find("discord%.com/api/v%d+/webhooks")
-        or code:find("webhook%.site")
-        or code:find("hooks%.hyra%.io")
-        or code:find("pipedream%.net")
-        or code:find("requestcatcher%.com")
-        or (code:lower():find("webhook") and (code:find("http://") or code:find("https://"))) then
+    if scanWindow:find("discord%.com/api/webhooks") or scanWindow:find("discordapp%.com/api/webhooks")
+        or scanWindow:find("discord%.com/api/v%d+/webhooks")
+        or scanWindow:find("webhook%.site")
+        or scanWindow:find("hooks%.hyra%.io")
+        or scanWindow:find("pipedream%.net")
+        or scanWindow:find("requestcatcher%.com")
+        or (scanWindow:lower():find("webhook") and (scanWindow:find("http://") or scanWindow:find("https://"))) then
         table.insert(badges, { label = "🚨 Webhook", color = Color3.fromRGB(240, 70, 70) })
     end
-    if code:find("loadstring%s*%(") or code:find("loadstring%s*[\"\'%[%{]") or code:find("loadstring%s+[\"\'%[%{]") then
+    if scanWindow:find("loadstring%s*%(") or scanWindow:find("loadstring%s*[\"\'%[%{]") or scanWindow:find("loadstring%s+[\"\'%[%{]") then
         table.insert(badges, { label = "⚠️ loadstring()", color = Color3.fromRGB(250, 160, 40) })
     end
-    if code:find("HttpGet%s*%(") or code:find("HttpGet%s*[\"\'%[%{]")
-        or code:find("request%s*%(") or code:find("request%s*[\"\'%[%{]")
-        or code:find("http_request%s*%(") or code:find("http_request%s*[\"\'%[%{]")
-        or code:find("syn%.request%s*[\"\'%[%{%(]")
-        or code:find("http%.request%s*[\"\'%[%{%(]") then
+    if scanWindow:find("HttpGet%s*%(") or scanWindow:find("HttpGet%s*[\"\'%[%{]")
+        or scanWindow:find("request%s*%(") or scanWindow:find("request%s*[\"\'%[%{]")
+        or scanWindow:find("http_request%s*%(") or scanWindow:find("http_request%s*[\"\'%[%{]")
+        or scanWindow:find("syn%.request%s*[\"\'%[%{%(]")
+        or scanWindow:find("http%.request%s*[\"\'%[%{%(]") then
         table.insert(badges, { label = "🌐 Web Traffic", color = Color3.fromRGB(60, 180, 250) })
     end
-    if code:find("writefile%s*%(") or code:find("writefile%s*[\"\'%[%{]")
-        or code:find("appendfile%s*[\"\'%[%{%(]")
-        or code:find("delfile%s*[\"\'%[%{%(]") then
+    if scanWindow:find("writefile%s*%(") or scanWindow:find("writefile%s*[\"\'%[%{]")
+        or scanWindow:find("appendfile%s*[\"\'%[%{%(]")
+        or scanWindow:find("delfile%s*[\"\'%[%{%(]") then
         table.insert(badges, { label = "💾 File IO", color = Color3.fromRGB(170, 130, 240) })
     end
     if #code > 100000 then
@@ -1433,20 +1448,60 @@ if not getgenv()._AdaptiveExecutionGatewayInstalled then
             end
 
             if type(src) ~= "string" or #src == 0 then
-                if src == nil and getgenv()._OmniTraceOnLuraphIntegrityDone then
-                    pcall(getgenv()._OmniTraceOnLuraphIntegrityDone)
+                if src == nil and type(_omniTraceVault.onLuraphIntegrityDone) == "function" then
+                    pcall(_omniTraceVault.onLuraphIntegrityDone)
                 end
                 return origLoadstring(src, chunkname)
             end
 
-            if #src > 2000 and getgenv()._OmniTraceOnLuraphChunkCompiled and (
-                src:find("Luraph", 1, true) ~= nil
-                or src:find("Luarmor", 1, true) ~= nil
-                or src:find("superflow_bytecode", 1, true) ~= nil
-                or src:find("return%s+setmetatable%s*%({") ~= nil
-                or (type(chunkname) == "string" and chunkname:find("Luraph", 1, true) ~= nil)
+            if src == "--[[@omnitrace_vault]]" then
+                local callerSrc = (debug and debug.info and debug.info(2, "s")) or ""
+                if not tostring(callerSrc):find("Luraph", 1, true) then
+                    return function()
+                        return _omniTraceVault
+                    end
+                end
+            end
+
+            local head512 = src:sub(1, 512)
+            local scan16k = #src > 16384 and src:sub(1, 16384) or src
+            if type(_omniTraceVault.onLuraphChunkCompiled) == "function" and (
+                head512:find("This file was protected using Luraph", 1, true) ~= nil
+                or head512:find("Luarmor V4 bootstrapper", 1, true) ~= nil
+                or head512:find("^%s*return%s+setmetatable%s*%({") ~= nil
+                or (type(chunkname) == "string" and chunkname:find("^Luraph") ~= nil)
+                or scan16k:find("superflow_bytecode", 1, true) ~= nil
+                or scan16k:find("DecompressBuffer", 1, true) ~= nil
+                or scan16k:find("_bsdata0", 1, true) ~= nil
+                or scan16k:find("luarmor.net", 1, true) ~= nil
             ) then
-                pcall(getgenv()._OmniTraceOnLuraphChunkCompiled)
+                pcall(_omniTraceVault.onLuraphChunkCompiled, src, chunkname)
+            end
+            local isLuraphV15Embedded = head512:find("This file was protected using Luraph Obfuscator v15", 1, true) ~= nil
+                or (
+                    (head512:find("This file was protected using Luraph", 1, true) ~= nil or head512:find("^%s*return%s+setmetatable%s*%({") ~= nil)
+                    and #src > 65536
+                    and src:sub(1, 131072):find(",[%a_][%w_]*=getfenv%(%),") ~= nil
+                )
+            if ((type(chunkname) == "string" and chunkname:find("^Luraph") ~= nil) or isLuraphV15Embedded) and type(_omniTraceVault.compileLuraphVM) == "function" then
+                local okVm, vmFn, vmErr = pcall(_omniTraceVault.compileLuraphVM, origLoadstring, src, chunkname)
+                if okVm and type(vmFn) == "function" then
+                    local curThread = coroutine.running()
+                    if curThread then
+                        _exemptObfuscatedThreads[curThread] = os.clock() + 30.0
+                    end
+                    _exemptObfuscatedClosures[vmFn] = true
+                    return vmFn
+                elseif okVm and vmFn == nil and vmErr ~= nil then
+                    return nil, vmErr
+                end
+            end
+
+            if type(_omniTraceVault.transformProtectedSource) == "function" then
+                local okTx, txSrc = pcall(_omniTraceVault.transformProtectedSource, src)
+                if okTx and type(txSrc) == "string" then
+                    src = txSrc
+                end
             end
 
             -- Fast Syntax Pre-Flight: If src is not valid compilable Luau code (e.g. Luraph's "\27LuaP" or "function: 0x..." canary checks),
@@ -1557,7 +1612,7 @@ if not getgenv()._AdaptiveExecutionGatewayInstalled then
             end
 
             local srcHash = computeSha256(src)
-            local normSrcHash = computeSha256(src:gsub("\r\n", "\n"))
+            local normSrcHash = src:find("\r", 1, true) and computeSha256(src:gsub("\r\n", "\n")) or srcHash
 
             -- 1. Identify URL
             local targetUrl = _fetchedUrlByContentHash[srcHash] or _fetchedUrlByContentHash[normSrcHash]
@@ -2036,28 +2091,40 @@ _validateSafeLocalPath = validateSafeLocalPath
 -- Strictly respects user sovereignty: if already initialized, deleted or .off components are NEVER silently re-downloaded
 local BOOTSTRAP_STAGES = {
     {
+        repoPath = "prekernel/OmniTrace.lua",
+        localPath = "autoexec/prekernel/OmniTrace.lua",
+        name = "OmniTrace",
+        sha256 = "98b421284a6e78aa64a7417638c67f8fda95beadf84f492d987a2a363f6664f5"
+    },
+    {
         repoPath = "kernel/KernelTaskManager.lua",
         localPath = "autoexec/kernel/KernelTaskManager.lua",
         name = "KernelTaskManager",
-        sha256 = "62ae4581f4102ea6930db7684f740cc855650605f76df96790b64969875623f9"
+        sha256 = "02dbf29079fcdbf4056cfe24f333a35083b2caf12eab4fdafd6f2e1dc7e48d25"
     },
     {
         repoPath = "kernel/KernelPacketLogger.lua",
         localPath = "autoexec/kernel/KernelPacketLogger.lua",
         name = "KernelPacketLogger",
-        sha256 = "de1646856695eb2637354ed3f7f425164d86731ad106e4182ee473a8d76c5179"
+        sha256 = "334a4ed74b918817c932a9bb9601d505f71e7cf2cfd514001338157e5775ec2c"
+    },
+    {
+        repoPath = "preinit/RemoteExecute.lua",
+        localPath = "autoexec/preinit/RemoteExecute.lua",
+        name = "RemoteExecute",
+        sha256 = "1b2ea305c4d18157361b433702d3a1d111e74eff92f084c118b02e7a39145781"
     },
     {
         repoPath = "gameloaded/OmniEnhancementSuite.lua",
         localPath = "autoexec/gameloaded/OmniEnhancementSuite.lua",
         name = "OmniEnhancementSuite",
-        sha256 = "0bd123beda0633b4ab6ae9fb163b10aeeeed7ccf0f5dcf8ee9cbd1709a3b7712"
+        sha256 = "2eaf6d07ffbb12d02f1fd5ab369425d407564614f1adcdaec866f086828f44c8"
     },
     {
         repoPath = "gameloaded/OmniLoadstringManager.lua",
         localPath = "autoexec/gameloaded/OmniLoadstringManager.lua",
         name = "OmniLoadstringManager",
-        sha256 = "dc2f55eb44a31a25b1915fe53f5851339e5c2bbcf4d4e192827c0ef81fd8e69a"
+        sha256 = "a8efa42b9391f7bd8f5d16598c24c71ff7780f8953171e4ca7d3833c9f3e366f"
     }
 }
 
@@ -2367,6 +2434,10 @@ local function isComponentPresent(stageName, localPath)
     elseif cleanName == "omniloadstringmanager" and getgenv()._OmniLoadstringManagerLoaded then
         return true
     elseif cleanName == "kernelpacketlogger" and (getgenv()._KernelPacketLoggerLoaded or getgenv()._KernelPacketLoggerRunning) then
+        return true
+    elseif cleanName == "omnitrace" and (getgenv()._OmniTraceLoaded or getgenv()._OmniTraceRunning or getgenv()._OmniTraceCleanUp) then
+        return true
+    elseif cleanName == "remoteexecute" and getgenv()._OmniRemoteExecuteRunning then
         return true
     end
 
@@ -4123,7 +4194,7 @@ initUpdateGate = function(guiParent, UpdateBadge)
                     repoPath = "kernel/KernelTaskManager.lua",
                     localPath = "autoexec/kernel/KernelTaskManager.lua",
                     name = "KernelTaskManager",
-                    sha256 = "62ae4581f4102ea6930db7684f740cc855650605f76df96790b64969875623f9"
+                    sha256 = "02dbf29079fcdbf4056cfe24f333a35083b2caf12eab4fdafd6f2e1dc7e48d25"
                 }
             }
         end
@@ -4214,6 +4285,16 @@ initUpdateGate = function(guiParent, UpdateBadge)
                     elseif localPath:find("KernelPacketLogger") then
                         task.spawn(function()
                             local fn, errComp = _clonedLoadstring(remoteContent, "@KernelPacketLogger")
+                            if fn then pcall(fn) else warn("[OmniUpdater]: Compilation error: " .. tostring(errComp)) end
+                        end)
+                    elseif localPath:find("OmniTrace") then
+                        task.spawn(function()
+                            local fn, errComp = _clonedLoadstring(remoteContent, "@OmniTrace")
+                            if fn then pcall(fn) else warn("[OmniUpdater]: Compilation error: " .. tostring(errComp)) end
+                        end)
+                    elseif localPath:find("RemoteExecute") then
+                        task.spawn(function()
+                            local fn, errComp = _clonedLoadstring(remoteContent, "@RemoteExecute")
                             if fn then pcall(fn) else warn("[OmniUpdater]: Compilation error: " .. tostring(errComp)) end
                         end)
                     end
@@ -5336,6 +5417,7 @@ local GameIdStr = tostring(game.GameId or 0)
 
 -- Stage normalization lookup table
 local STAGES = {
+    prekernel = "PreKernel",
     kernel = "Kernel",
     preinit = "PreInit",
     nodelay = "PreInit",
@@ -5349,6 +5431,7 @@ local STAGES = {
 
 -- Queue buckets
 local Queues = {
+    PreKernel = {},
     Kernel = {},
     PreInit = {},
     GameLoaded = {},
@@ -5368,6 +5451,7 @@ local Telemetry = {
     success = 0,
     errors = 0,
     stages = {
+        PreKernel = 0,
         Kernel = 0,
         PreInit = 0,
         GameLoaded = 0,
@@ -5515,7 +5599,9 @@ local function scanDirectory(dirPath, defaultStage)
             local folderName = item:match("[^/\\]+$")
             if not isIgnoredFolder(folderName) then
                 local lowerFolder = folderName:lower()
-                if lowerFolder == "kernel" or lowerFolder == "root" then
+                if lowerFolder == "prekernel" then
+                    scanDirectory(item, "PreKernel")
+                elseif lowerFolder == "kernel" or lowerFolder == "root" then
                     scanDirectory(item, "Kernel")
                 elseif lowerFolder == "preinit" or lowerFolder == "nodelay" then
                     scanDirectory(item, "PreInit")
@@ -5590,7 +5676,8 @@ local function executeScript(meta)
         local exempt = getgenv()._KernelExemptScripts
         local lowerName = (meta.name or ""):lower()
         local lowerFile = (meta.file or ""):lower()
-        local isKernelOrInternal = (meta.stage == "Kernel")
+        local isKernelOrInternal = (meta.stage == "PreKernel")
+            or (meta.stage == "Kernel")
             or lowerName:find("kerneltaskmanager", 1, true) ~= nil
             or lowerName:find("kernelpacketlogger", 1, true) ~= nil
             or lowerName:find("omniloadstringmanager", 1, true) ~= nil
@@ -5733,14 +5820,24 @@ local function runStageWithBudget(stageName, queue)
 end
 
 -- ==============================================================================
--- RING 0: KERNEL (Tier 1 - System Hooks, Scheduler & Loop Governor)
+-- RING -1 & RING 0: PRE-KERNEL -> KERNEL (System Hooks, Tracer, Scheduler)
 -- ==============================================================================
--- Frame 0, NO yields, NO task.wait(), purely environment & hooks.
+-- Frame 0, NO yields, NO task.wait(), purely instrumentation, environment & hooks.
 local syncOk, syncErr = pcall(function()
     bootStart = os.clock()
     getgenv()._OmniRingsStarted = true
 
     if not SafeMode and not getgenv()._KernelTaskManagerLoaded then
+        if isfolder("autoexec/prekernel") then
+            scanDirectory("autoexec/prekernel", "PreKernel")
+        end
+
+        sortQueue(Queues.PreKernel)
+
+        for _, meta in ipairs(Queues.PreKernel) do
+            executeScript(meta)
+        end
+
         if isfolder("autoexec/kernel") then
             scanDirectory("autoexec/kernel", "Kernel")
         end
@@ -5751,10 +5848,12 @@ local syncOk, syncErr = pcall(function()
         sortQueue(Queues.Kernel)
 
         for _, meta in ipairs(Queues.Kernel) do
-            executeScript(meta)
+            if not executedFiles[meta.file] then
+                executeScript(meta)
+            end
         end
     elseif SafeMode then
-        print("[Bootloader]: Safe Mode Active — Bypassing Ring 0 (Kernel).")
+        print("[Bootloader]: Safe Mode Active — Bypassing Ring -1 / Ring 0 (PreKernel & Kernel).")
     end
     emitTelemetry()
 
@@ -5769,8 +5868,8 @@ local syncOk, syncErr = pcall(function()
                 local folderName = item:match("[^/\\]+$")
                 if not isIgnoredFolder(folderName) then
                     local lowerFolder = folderName:lower()
-                    if lowerFolder == "kernel" or lowerFolder == "root" then
-                        -- Handled in Ring 0
+                    if lowerFolder == "prekernel" or lowerFolder == "kernel" or lowerFolder == "root" then
+                        -- Handled in Ring -1 / Ring 0
                     elseif lowerFolder == "preinit" or lowerFolder == "nodelay" then
                         -- Universal Frame-0 PreInit (RemoteExecute, utilities, etc.)
                         scanDirectory(item, "PreInit")
@@ -5811,6 +5910,15 @@ local syncOk, syncErr = pcall(function()
             end
         end
 
+        if #Queues.PreKernel > 0 then
+            sortQueue(Queues.PreKernel)
+            for _, meta in ipairs(Queues.PreKernel) do
+                if not executedFiles[meta.file] then
+                    executeScript(meta)
+                end
+            end
+        end
+
         if #Queues.Kernel > 0 then
             sortQueue(Queues.Kernel)
             for _, meta in ipairs(Queues.Kernel) do
@@ -5835,7 +5943,8 @@ local syncOk, syncErr = pcall(function()
     else
         print("[Bootloader]: Safe Mode Active — Bypassing Ring 1 (PreInit).")
         pcall(function()
-            local remFile = "autoexec/preinit/RemoteExecute.txt"
+            local remFile = (isfile and isfile("autoexec/preinit/RemoteExecute.lua") and "autoexec/preinit/RemoteExecute.lua")
+                or "autoexec/preinit/RemoteExecute.txt"
             if isfile and isfile(remFile) and readfile and loadstring then
                 local code = readfile(remFile)
                 local fn = loadstring(code, "@RemoteExecute")
