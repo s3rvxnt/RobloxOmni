@@ -169,7 +169,7 @@ The loop governor continuously monitors intercepted `task.wait` and `wait` calls
 
 ## Update Gate & Security Engine
 
-The Update Gate (`Shift + F7`) provides an in-game inspection layer for remote script updates and bootloader revisions. Keystroke detection checks `UserInputService:GetFocusedTextBox()`, ensuring the UI does not trigger while typing in chat or text inputs.
+The Update Gate (`F6`) provides an in-game inspection layer for remote script updates and bootloader revisions. Keystroke detection checks `UserInputService:GetFocusedTextBox()` and ignores `Shift + F6` (reserved for OmniTrace), ensuring the UI never collides with chat inputs or other panels.
 
 ### In-Game Git Diff Viewer
 
@@ -193,7 +193,7 @@ The diff sanitizer unmasks invisible Unicode characters and directional override
 
 ### Static AST & Security Heuristics Audit
 
-Incoming code updates are scanned across 8 heuristic security categories:
+Incoming code updates are scanned across 8 heuristic security categories (bounded to a fast 64 KB head+tail scan window on multi-megabyte single-line VMs so main-thread rendering never stalls):
 * **Obfuscation**: Identifies precompiled bytecode headers (`\27Lua`), barcode variables (`[Il1]{8,}` >= 5), hex patterns (`_0x%x{4,}` >= 8), packed decimal byte streams (`\[0-9]{3}` > 80), packed hex streams (`\x%x%x` > 80), single-line VM dispatchers (> 2500 characters), excessive `string.char` cascades (>= 15), and signatures for known obfuscators (Luarmor, Luraph, IronBrew, MoonSec, Prometheus, PSU, Aztup, Boron, WeAreDevs, Xen).
 * **Trojan Source (BiDi)**: Flags bidirectional Unicode override sequences.
 * **Unicode Smuggling**: Flags homoglyphs disguised within variable and identifier tokens.
@@ -215,7 +215,7 @@ Updated bootloader payloads are staged to `autoexec/Bootloader_Updated.lua`. SHA
 
 ## Loadstring & Trust Manager
 
-The Loadstring Manager (`Shift + F6` or `F6`, `Escape` to close) provides an offline ledger and execution manager for remote scripts.
+The Loadstring Manager (`F7`, `Escape` to close) provides an offline ledger and execution manager for remote scripts.
 
 * **Ledger Schema (`workspace/Omni_TrustedUrls.json`)**: Tracks approved URLs, friendly labels, SHA-256 content hashes, local cache file paths, verification timestamps, and auto-update policies.
 * **Offline Script Caching**: Approved scripts are cached locally in `workspace/omni_trusted_scripts/<sanitized_domain>_<hash10>.lua`. If a script URL is invoked while offline or without changes, it executes directly from local storage.
@@ -226,15 +226,32 @@ The Loadstring Manager (`Shift + F6` or `F6`, `Escape` to close) provides an off
 
 ---
 
+## OmniTrace Behavioral Tracer (`Ring -1: PreKernel`)
+
+`prekernel/OmniTrace.lua` (`Shift + F6`) executes synchronously in `Ring -1` before any other ring touches `getgenv()`, capturing deep runtime behavioral telemetry without tripping VM anti-tamper checks:
+* **Virgin-Environment Root Handoff**: Preserves a virgin `getgenv()` and frozen cloned `getrenv().task` (`newcclosure` wait) during outer VM integrity checks, installing capability-membrane & `hookmetamethod` (`__index` / `__newindex` / `__namecall`) instrumentation cleanly at payload handoff.
+* **Full Cold-Boot & Live Capture**: Records HTTP/auth calls, RemoteEvent/RemoteFunction payloads, UI construction hierarchies, and environment mutations for downstream analysis without dropping FPS on multi-megabyte UI VMs.
+
+---
+
+## Kernel Packet Logger & `0x83` Dissector (`Ring 0: Kernel`)
+
+`kernel/KernelPacketLogger.lua` (`Shift + F7`) provides low-level network inspection inside `Ring 0`:
+* **Real-Time Replication & Remote Dissection**: Inspects outbound and inbound network traffic, `0x83` replication sub-packets, payload sizes, and per-remote bandwidth/rate telemetry inside an interactive in-game HUD.
+
+---
+
 ## Controls & Safe Mode
 
 ### Hotkey Reference
 
 | Shortcut | Target File | Controlling Function | Operational Scope |
 | :--- | :--- | :--- | :--- |
-| **`Shift + F8`** | `kernel/KernelTaskManager.lua` | `toggleHUD()` | Toggles Kernel Task Manager HUD. Keystroke ignored if Shift is not held. |
-| **`Shift + F7`** | `Bootloader.lua` | `openUpdateModal()` | Toggles Update Gate and diff viewer. Ignored if a textbox is focused. |
-| **`Shift + F6` / `F6`** | `gameloaded/OmniLoadstringManager.lua` | `toggleManager()` | Toggles Loadstring & Trust Manager. Pressing `Escape` closes modal. |
+| **`F6`** | `Bootloader.lua` | `openUpdateModal()` | Toggles Update Gate and diff viewer (when Shift is not held). |
+| **`F7`** | `gameloaded/OmniLoadstringManager.lua` | `toggleManager()` | Toggles Loadstring & Trust Manager (`Escape` closes modal). |
+| **`Shift + F6`** | `prekernel/OmniTrace.lua` | OmniTrace HUD | Toggles OmniTrace Behavioral Telemetry & Capture HUD. |
+| **`Shift + F7`** | `kernel/KernelPacketLogger.lua` | Packet Logger HUD | Toggles Kernel Packet Logger & `0x83` Replication Dissector. |
+| **`Shift + F8`** | `kernel/KernelTaskManager.lua` | `toggleHUD()` | Toggles Kernel Task Manager & Loop Governor HUD. |
 | **`Hold Shift at Launch`** | `Bootloader.lua` | Frame 0 Early Check | Engages Safe Mode. Bypasses third-party autoexec scripts with 0ms added delay. |
 
 ### Safe Mode Architecture & Trigger Vectors
@@ -248,18 +265,18 @@ Safe Mode isolates the client environment if a third-party script causes a crash
 4. **Hook Poisoning**: Detected if an earlier autoexec script hijacked or tampered with core primitives (`clonefunction`, `iscclosure`, `debug.info`).
 
 #### Safe Mode Suppression Matrix
-* **Rings 0–4 (`kernel/`, `preinit/`, `gameloaded/`, `characterloaded/`, `deferred/`)**: Bypassed completely.
+* **Rings -1 through 4 (`prekernel/`, `kernel/`, `preinit/`, `gameloaded/`, `characterloaded/`, `deferred/`)**: Bypassed completely.
 * **Remote GitHub Bootstrap**: Bypassed.
 * **Dynamic Bootloader Handoff**: Bypassed.
-* **Update Gate HUD (`Shift + F7`)**: Remains operational, allowing users to view diffs, roll back changes, or reinstall components.
-* **Diagnostic Backdoor (`autoexec/preinit/RemoteExecute.txt`)**: If present, this file is explicitly executed via `task.spawn`. This provides an out-of-band channel for external launchers (Potassium, RAM, Voidstrap) or developers to inject diagnostic code into an otherwise clean environment.
+* **Update Gate HUD (`F6`)**: Remains operational, allowing users to view diffs, roll back changes, or reinstall components.
+* **Diagnostic Backdoor (`autoexec/preinit/RemoteExecute.lua` or `.txt`)**: If present, this file is explicitly executed via `task.spawn`. This provides an out-of-band channel for external CLIs (`scripts/roblox_client.py`) or developers to inject diagnostic code into an otherwise clean environment.
 * **Helper Function**: `getgenv().RejoinSafeMode()` remains exported to allow automated safe restarts.
 
 ### Remote Safety Advisory
 
 The bootloader checks `manifest.json` on startup for an emergency lockdown advisory (`lockdown == true`). If active:
 * Omni immediately halts all execution rings and removes `Bootloader_Running.lock`.
-* An advisory notice is displayed in the Update Gate (`Shift + F7`).
+* An advisory notice is displayed in the Update Gate (`F6`).
 * Omni **never** disconnects the client or closes the game session. The player remains connected, while third-party rings remain unloaded to protect accounts against unexpected engine updates or detection vectors.
 
 ---
